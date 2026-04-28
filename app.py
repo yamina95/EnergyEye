@@ -105,6 +105,14 @@ def validate_reading(data):
 
     if value is None:
         return False, "value is required"
+
+    # Accept int, float, or numeric string like "142.5"
+    if isinstance(value, str):
+        try:
+            value = float(value)
+        except ValueError:
+            return False, "value must be a number"
+
     if not isinstance(value, (int, float)):
         return False, "value must be a number"
     if value < 0:
@@ -226,6 +234,7 @@ def home():
             "POST /api/meters": "Create meter for logged-in user (protected)",
             "GET /api/meters": "List user meters (protected)",
             "POST /api/readings": "Add a new meter reading (protected)",
+            "POST /api/external/reading": "Add a new reading from AI / Render / device using API key",
             "GET /api/readings": "Get all readings for logged-in user (protected)",
             "GET /api/readings/<meter_id>": "Get readings for one meter (protected)",
             "GET /api/readings/filter": "Get readings by date range (protected)",
@@ -316,7 +325,7 @@ def login():
 
         token_payload = {
             "user_id": user["id"],
-            "username": user["user_name"],  # correct column
+            "username": user["user_name"],
             "exp": datetime.utcnow() + timedelta(hours=24)
         }
         token = jwt.encode(token_payload, SECRET_KEY, algorithm="HS256")
@@ -413,6 +422,8 @@ def add_reading(current_user_id, current_username):
             meter_id = int(meter_id)
 
         value = data["value"]
+        if isinstance(value, str):
+            value = float(value)
 
         conn = get_db_connection()
         cursor = conn.cursor()
@@ -434,6 +445,75 @@ def add_reading(current_user_id, current_username):
             data={"reading_id": reading_id, "meter_id": meter_id, "value": value},
             message="Reading added successfully!",
             status_code=201
+        )
+
+    except Exception as e:
+        return error_response(f"Server error: {str(e)}", 500)
+
+
+# ===== EXTERNAL / AI / RENDER (API KEY PROTECTED) =====
+# ===== EXTERNAL / AI / RENDER (API KEY PROTECTED) =====
+@app.route("/api/external/reading", methods=["POST"])
+def external_reading():
+    try:
+        api_key = request.headers.get("X-API-Key")
+        if api_key != os.getenv("DEVICE_API_KEY"):
+            return error_response("Unauthorized source", 401)
+
+        data = request.get_json() or {}
+
+        is_valid, msg = validate_reading(data)
+        if not is_valid:
+            return error_response(msg, 400)
+
+        meter_id = data.get("meter_id")
+        value = data.get("value")
+        image_url = data.get("image_url", None)
+
+        if isinstance(meter_id, str):
+            meter_id = int(meter_id)
+
+        if isinstance(value, str):
+            value = float(value)
+
+        conn = get_db_connection()
+        cursor = conn.cursor()
+
+        cursor.execute("SELECT id FROM meters WHERE id = ?", (meter_id,))
+        meter = cursor.fetchone()
+
+        if not meter:
+            conn.close()
+            return error_response("Meter not found", 404)
+
+        cursor.execute(
+            "SELECT value FROM readings WHERE meter_id = ? ORDER BY timestamp DESC LIMIT 1",
+            (meter_id,)
+        )
+        last_reading = cursor.fetchone()
+
+        if last_reading and value < float(last_reading["value"]):
+            conn.close()
+            return error_response("Reading must be greater than previous value", 400)
+
+        cursor.execute("""
+            INSERT INTO readings (meter_id, value, timestamp, image_url)
+            VALUES (?, ?, ?, ?)
+        """, (meter_id, value, datetime.now().isoformat(), image_url))
+
+        conn.commit()
+        reading_id = cursor.lastrowid
+        conn.close()
+
+        return success_response(
+            {
+                "reading_id": reading_id,
+                "meter_id": meter_id,
+                "value": value,
+                "image_url": image_url
+            },
+            "Reading saved from external source",
+            201
         )
 
     except Exception as e:
@@ -707,7 +787,7 @@ def get_consumption_summary(current_user_id, current_username):
 def get_consumption_breakdown(current_user_id, current_username):
     try:
         meter_id = request.args.get("meter_id")
-        breakdown_type = request.args.get("type", "daily")  # daily/monthly (we calculate daily here)
+        breakdown_type = request.args.get("type", "daily")
         days = int(request.args.get("days", 7))
 
         if breakdown_type not in ["daily", "monthly"]:
@@ -794,7 +874,6 @@ def create_alert(current_user_id, current_username):
         conn = get_db_connection()
         cursor = conn.cursor()
 
-        # If meter_id provided, verify ownership
         if meter_id is not None:
             if isinstance(meter_id, str) and meter_id.isdigit():
                 meter_id = int(meter_id)
